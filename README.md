@@ -1,6 +1,6 @@
 # Assignment 08 · Fullstack RBAC
 
-Phạm Ngọc Tuyên · MSSV 20235455 · IT4409. Bản thực hành này sử dụng kiến trúc và mã nguồn của [DuongAn15/Fullstack_RABC](https://github.com/DuongAn15/Fullstack_RABC) làm nền. Lịch sử của repo này chỉ ghi lại các thay đổi trên bản thực hành.
+Phạm Ngọc Tuyên · MSSV 20235455 · IT4409.
 
 Ứng dụng bài tập quản lý người dùng và phân quyền. Backend: Express, MongoDB, Mongoose, JWT; frontend: React CDN và Axios.
 
