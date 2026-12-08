@@ -35,8 +35,32 @@ const requirePermission = p => [authenticate, (req,res,next) => { if (!req.permi
 const getUser = async id => { if (!idOK(id)) fail(404,'USER_NOT_FOUND','Không tìm thấy người dùng.'); const u = await User.findOne({_id:id,status:{$ne:'deleted'}}).populate('roles'); if (!u) fail(404,'USER_NOT_FOUND','Không tìm thấy người dùng.'); return u; };
 const getRole = async id => { if (!idOK(id)) fail(404,'ROLE_NOT_FOUND','Không tìm thấy vai trò.'); const r=await Role.findById(id); if (!r) fail(404,'ROLE_NOT_FOUND','Không tìm thấy vai trò.'); return r; };
 const checkEscalation = (req,permissions) => { if (permissions.some(p=>!req.permissions.includes(p))) fail(403,'PRIVILEGE_ESCALATION','Không thể thao tác với quyền vượt quá quyền của bạn.'); };
-const checkLastAdmin = async user => { if (user.status !== 'active' || !user.roles.some(r=>r.code==='super-admin')) return; const role = await Role.findOne({code:'super-admin'}); if (await User.countDocuments({status:'active',roles:role._id}) <= 1) fail(409,'LAST_SUPER_ADMIN','Phải còn ít nhất một super-admin đang hoạt động.'); };
 const validatePermissions = async list => { if (!Array.isArray(list) || list.some(x=>!str(x))) invalid([issue('permissions','INVALID_VALUE','permissions phải là mảng mã quyền.')]); const found=await Permission.countDocuments({code:{$in:list}}); if (found !== new Set(list).size) fail(400,'PERMISSION_NOT_FOUND','Danh sách chứa quyền không tồn tại.'); return [...new Set(list)]; };
+// Ordinary accounts can be updated in one conditional write. The condition also
+// covers a role granted concurrently between the permission check and this write.
+async function reduceUserAccess(id, update) {
+  if (!idOK(id)) fail(404, 'USER_NOT_FOUND', 'Không tìm thấy người dùng.');
+  const role = await Role.findOne({ code: 'super-admin' }).select('_id').lean();
+  if (!role) fail(500, 'INTERNAL_ERROR', 'Thiếu vai trò hệ thống.');
+  const target = { _id: id, status: { $ne: 'deleted' } };
+  const options = { new: true, runValidators: true };
+  const ordinary = await User.findOneAndUpdate({
+    ...target, $or: [{ status: 'locked' }, { roles: { $ne: role._id } }],
+  }, update, options).populate('roles');
+  if (ordinary) return ordinary;
+  if (!await User.exists(target)) fail(404, 'USER_NOT_FOUND', 'Không tìm thấy người dùng.');
+
+  // All reductions affecting an active admin contend on the same role document.
+  // MongoDB retries a conflicting transaction with a fresh snapshot.
+  return mongoose.connection.transaction(async session => {
+    await Role.collection.updateOne({ _id: role._id }, { $inc: { adminRevision: 1 } }, { session });
+    const user = await User.findOneAndUpdate(target, update, { ...options, session }).populate('roles');
+    if (!user) fail(404, 'USER_NOT_FOUND', 'Không tìm thấy người dùng.');
+    const survivor = await User.exists({ status: 'active', roles: role._id }).session(session);
+    if (!survivor) fail(409, 'LAST_SUPER_ADMIN', 'Phải còn ít nhất một super-admin đang hoạt động.');
+    return user;
+  }, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
+}
 function query(params, allowedSort, defaultSort) {
   const errors = [];
   const page = parseInteger(params.page, 1);
@@ -77,11 +101,39 @@ api.get('/me',authenticate,(req,res)=>res.json({...userView(req.user),permission
 api.get('/users',requirePermission('users:read'),wrap(async(req,res)=>{ const {page,limit,sort,errors}=query(req.query,['fullName','email','createdAt','lastLoginAt'],'-createdAt'); const filter={status:{$ne:'deleted'}}; if(req.query.status!==undefined) { if(!['active','locked'].includes(req.query.status)) errors.push(issue('status','INVALID_VALUE','Trạng thái không hợp lệ.')); else filter.status=req.query.status; } if(req.query.roleId!==undefined) { if(!idOK(req.query.roleId)) errors.push(issue('roleId','INVALID_VALUE','roleId không hợp lệ.')); else filter.roles=req.query.roleId; } checkQuery(errors); if(req.query.q) filter.$or=[{fullName:{$regex:escapeRegex(req.query.q.trim()),$options:'i'}},{email:{$regex:escapeRegex(req.query.q.trim()),$options:'i'}}]; const [items,total]=await Promise.all([User.find(filter).populate('roles').sort(`${sort} _id`).skip((page-1)*limit).limit(limit),User.countDocuments(filter)]); res.json({data:items.map(userView),meta:meta(page,limit,total)}); }));
 api.post('/users',requirePermission('users:create'),wrap(async(req,res)=>{ const data=validateUser(req.body,true); let roles; if ('roleIds' in req.body && !req.permissions.includes('roles:assign')) fail(403,'FORBIDDEN','Bạn không có quyền gán vai trò.'); if (req.body.roleIds?.length) { const ids=[...new Set(req.body.roleIds.map(id=>id.toLowerCase()))]; if(ids.some(x=>!idOK(x))) fail(400,'ROLE_NOT_FOUND','Vai trò không tồn tại.'); roles=await Role.find({_id:{$in:ids}}); if(roles.length!==ids.length) fail(400,'ROLE_NOT_FOUND','Vai trò không tồn tại.'); roles.forEach(r=>checkEscalation(req,r.permissions)); } else { const member=await Role.findOne({code:'member'}); if(!member) fail(500,'INTERNAL_ERROR','Thiếu vai trò mặc định.'); roles=[member]; } const u=await User.create({...data,passwordHash:await bcrypt.hash(req.body.password,10),roles:roles.map(r=>r._id)}); const populated=await getUser(u._id); res.location(`/api/v1/users/${u._id}`).status(201).json(userView(populated)); }));
 api.get('/users/:userId',requirePermission('users:read'),wrap(async(req,res)=>res.json(userView(await getUser(req.params.userId)))));
-api.patch('/users/:userId',requirePermission('users:update'),wrap(async(req,res)=>{ const data=validateUser(req.body,false); const u=await getUser(req.params.userId); if(data.status==='locked'&&u.status!=='locked') { if(String(u._id)===String(req.user._id)) fail(403,'SELF_ACTION_FORBIDDEN','Không thể tự khóa.'); await checkLastAdmin(u); } Object.assign(u,data); await u.save(); res.json(userView(u)); }));
-api.delete('/users/:userId',requirePermission('users:delete'),wrap(async(req,res)=>{ const u=await getUser(req.params.userId); if(String(u._id)===String(req.user._id)) fail(403,'SELF_ACTION_FORBIDDEN','Không thể tự xóa.'); await checkLastAdmin(u); u.status='deleted'; await u.save(); res.status(204).end(); }));
+api.patch('/users/:userId', requirePermission('users:update'), wrap(async (req, res) => {
+  const data = validateUser(req.body, false);
+  if (data.status !== 'locked') {
+    const user = await getUser(req.params.userId);
+    Object.assign(user, data);
+    await user.save();
+    return res.json(userView(user));
+  }
+  if (req.params.userId.toLowerCase() === String(req.user._id)) {
+    fail(403, 'SELF_ACTION_FORBIDDEN', 'Không thể tự khóa.');
+  }
+  const user = await reduceUserAccess(req.params.userId, { $set: data });
+  res.json(userView(user));
+}));
+api.delete('/users/:userId', requirePermission('users:delete'), wrap(async (req, res) => {
+  if (req.params.userId.toLowerCase() === String(req.user._id)) {
+    fail(403, 'SELF_ACTION_FORBIDDEN', 'Không thể tự xóa.');
+  }
+  await reduceUserAccess(req.params.userId, { $set: { status: 'deleted' } });
+  res.status(204).end();
+}));
 api.get('/users/:userId/roles',requirePermission('users:read'),wrap(async(req,res)=>{ const u=await getUser(req.params.userId); const data=userView(u).roles; res.json({data,meta:{totalItems:data.length}}); }));
 api.put('/users/:userId/roles/:roleId',requirePermission('roles:assign'),wrap(async(req,res)=>{ const u=await getUser(req.params.userId), r=await getRole(req.params.roleId); checkEscalation(req,r.permissions); await User.updateOne({_id:u._id},{$addToSet:{roles:r._id}}); res.status(204).end(); }));
-api.delete('/users/:userId/roles/:roleId',requirePermission('roles:assign'),wrap(async(req,res)=>{ const u=await getUser(req.params.userId), r=await getRole(req.params.roleId); if(String(u._id)===String(req.user._id)) fail(403,'SELF_ACTION_FORBIDDEN','Không thể tự gỡ vai trò.'); checkEscalation(req,r.permissions); if(r.code==='super-admin'&&u.roles.some(x=>String(x._id)===String(r._id))) await checkLastAdmin(u); await User.updateOne({_id:u._id},{$pull:{roles:r._id}}); res.status(204).end(); }));
+api.delete('/users/:userId/roles/:roleId', requirePermission('roles:assign'), wrap(async (req, res) => {
+  const user = await getUser(req.params.userId);
+  const role = await getRole(req.params.roleId);
+  if (String(user._id) === String(req.user._id)) fail(403, 'SELF_ACTION_FORBIDDEN', 'Không thể tự gỡ vai trò.');
+  checkEscalation(req, role.permissions);
+  const update = { $pull: { roles: role._id } };
+  if (role.code === 'super-admin') await reduceUserAccess(user._id, update);
+  else await User.updateOne({ _id: user._id }, update);
+  res.status(204).end();
+}));
 api.get('/roles',requirePermission('roles:read'),wrap(async(req,res)=>{ const {page,limit,sort,errors}=query(req.query,['name','code','createdAt'],'name'); checkQuery(errors); const filter=req.query.q?{$or:[{name:{$regex:escapeRegex(req.query.q.trim()),$options:'i'}},{code:{$regex:escapeRegex(req.query.q.trim()),$options:'i'}}]}:{}; const [items,total]=await Promise.all([Role.find(filter).sort(`${sort} _id`).skip((page-1)*limit).limit(limit),Role.countDocuments(filter)]); res.json({data:await Promise.all(items.map(roleView)),meta:meta(page,limit,total)}); }));
 api.post('/roles',requirePermission('roles:create'),wrap(async(req,res)=>{ const b=req.body||{}, errors=[]; keys(b,['code','name','description','permissions'],errors); if(!str(b.code)||!/^[a-z][a-z0-9-]{2,49}$/.test(b.code)) errors.push(issue('code','INVALID_VALUE','Mã vai trò không hợp lệ.')); if(!str(b.name)||b.name.trim().length<2||b.name.trim().length>100) errors.push(issue('name','INVALID_VALUE','Tên phải từ 2 đến 100 ký tự.')); if(b.description!==undefined&&!str(b.description)) errors.push(issue('description','INVALID_VALUE','Mô tả không hợp lệ.')); if(errors.length) invalid(errors); const permissions=await validatePermissions(b.permissions === undefined ? [] : b.permissions); checkEscalation(req,permissions); const r=await Role.create({code:b.code,name:b.name.trim(),description:b.description||'',permissions}); res.location(`/api/v1/roles/${r._id}`).status(201).json(await roleView(r)); }));
 api.get('/roles/:roleId',requirePermission('roles:read'),wrap(async(req,res)=>res.json(await roleView(await getRole(req.params.roleId)))));

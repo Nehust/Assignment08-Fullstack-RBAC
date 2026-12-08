@@ -6,7 +6,7 @@ Phạm Ngọc Tuyên · MSSV 20235455 · IT4409.
 
 ## Khởi chạy
 
-1. Cài Node.js và chạy MongoDB. Trong `backend`, sao chép `.env.example` thành `.env`, cấu hình `MONGODB_URI`, `JWT_SECRET` và `CORS_ORIGINS`.
+1. Cài Node.js và dùng MongoDB Atlas hoặc MongoDB local dạng replica set (một node cũng được). Các thao tác giảm quyền của super-admin đang hoạt động dùng transaction để duy trì BR-04 khi có nhiều request đồng thời. Trong `backend`, sao chép `.env.example` thành `.env`, cấu hình `MONGODB_URI`, `JWT_SECRET` và `CORS_ORIGINS`.
 2. Chạy `npm install`, `npm run seed`, rồi `npm start` trong thư mục `backend`.
 3. Phục vụ `frontend/` qua HTTP, ví dụ `python3 -m http.server 5500 --directory frontend`, rồi mở http://localhost:5500. Không mở bằng `file://`. Nếu đổi cổng hoặc origin, cập nhật `CORS_ORIGINS`. Frontend tự chọn API local khi chạy trên localhost/127.0.0.1, và dùng API online với các hostname khác.
 4. Trên database local mới, bốn tài khoản là `tuyen.pn235455@sis.hust.edu.vn`, `manager@sis.hust.edu.vn`, `auditor@sis.hust.edu.vn` và `member@sis.hust.edu.vn`. Mật khẩu minh họa local là `Admin@2026`. Các thành viên nhóm còn dùng dữ liệu minh họa. Seed chỉ thêm người dùng chưa tồn tại.
