@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: nehust-assignment08-rbac
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ACCESS_TOKEN_TTL
+        value: "3600"
+      - key: CORS_ORIGINS
+        value: https://nehust.github.io

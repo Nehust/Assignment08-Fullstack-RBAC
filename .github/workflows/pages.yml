@@ -1,0 +1,52 @@
+name: Deploy frontend to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Configure API origin
+        env:
+          RBAC_API_BASE: ${{ vars.RBAC_API_BASE }}
+        shell: python
+        run: |
+          import html, os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          url = os.environ.get('RBAC_API_BASE', '').strip().rstrip('/')
+          if url:
+              parts = urlsplit(url)
+              if parts.scheme != 'https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment or not parts.path.endswith('/api/v1'):
+                  raise ValueError('RBAC_API_BASE must be an HTTPS API URL ending in /api/v1')
+              page = Path('frontend/index.html')
+              tag = '<meta name="rbac-api" content="' + html.escape(url, quote=True) + '">'
+              page.write_text(page.read_text(encoding='utf-8').replace('</head>', tag + '</head>', 1), encoding='utf-8')
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
